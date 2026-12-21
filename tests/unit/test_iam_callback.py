@@ -3,7 +3,10 @@ from __future__ import annotations
 import os
 import base64
 import datetime
+from pathlib import Path
+from threading import Barrier
 from urllib.parse import parse_qs, urlparse
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -20,7 +23,13 @@ SESSION_NAME = "botocore-session-test"
 
 
 @pytest.fixture(autouse=True)
-def static_aws_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def static_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for key in list(os.environ):
+        if key.startswith("AWS_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
     monkeypatch.setenv("AWS_REGION", "ap-southeast-1")
@@ -92,13 +101,15 @@ def test_deprecated_callback_reuses_credentials(
     monkeypatch: pytest.MonkeyPatch,
     sessions_created: list[botocore.session.Session],
 ) -> None:
+    credentials = _rotating_credentials(expires_in=datetime.timedelta(hours=1))
+    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
     monkeypatch.setattr("wunderkafka.callbacks.auth.iam._default_callback", OAuthCallback())
     with pytest.warns(DeprecationWarning, match="OAuthCallback"):
         first, _ = oauth_callback(None)
         second, _ = oauth_callback(None)
 
     assert len(sessions_created) == 1
-    assert _access_key(first) == _access_key(second) == "AKIDEXAMPLE"
+    assert _access_key(first) == _access_key(second) == "ASIAKEY1"
 
 
 def test_credentials_are_resolved_once(
@@ -153,6 +164,31 @@ def test_credentials_that_fail_to_renew_are_resolved_again_on_the_next_call(
     assert _access_key(token) == "ASIAKEY1"
 
 
+def test_static_credentials_are_reloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    callback = OAuthCallback()
+    assert _access_key(callback(None)[0]) == "AKIDEXAMPLE"
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDROTATED")
+    assert _access_key(callback(None)[0]) == "AKIDROTATED"
+
+
+def test_concurrent_calls_share_refreshable_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    sessions_created: list[botocore.session.Session],
+) -> None:
+    credentials = _rotating_credentials(expires_in=datetime.timedelta(hours=1))
+    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
+    callback = OAuthCallback()
+    start = Barrier(4)
+
+    def sign(_: int) -> str:
+        start.wait(timeout=5)
+        return _access_key(callback(None)[0])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(sign, range(4))) == ["ASIAKEY1"] * 4
+    assert len(sessions_created) == 1
+
+
 @pytest.mark.parametrize(
     ("session_name", "expected"),
     [
@@ -160,20 +196,27 @@ def test_credentials_that_fail_to_renew_are_resolved_again_on_the_next_call(
         pytest.param(None, "from-env", id="unnamed-keeps-env"),
     ],
 )
-def test_role_session_name_is_set_only_when_given(
-    monkeypatch: pytest.MonkeyPatch,
-    session_name: str | None,
-    expected: str,
+def test_role_session_name_is_scoped_to_web_identity_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session_name: str | None, expected: str
 ) -> None:
+    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
+    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
     monkeypatch.setenv("AWS_ROLE_SESSION_NAME", "from-env")
-    seen: list[str | None] = []
+    monkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+    token_path = tmp_path / "token"
+    token_path.write_text("test-token")
+    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_path))
 
-    def get_credentials(_: botocore.session.Session) -> RefreshableCredentials:
-        seen.append(os.environ.get("AWS_ROLE_SESSION_NAME"))
-        return _rotating_credentials(expires_in=datetime.timedelta(hours=1))
+    class RequestIntercepted(Exception):
+        pass
 
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", get_credentials)
+    def inspect_request(params: dict[str, dict[str, str]], **_: object) -> None:
+        assert params["body"]["RoleSessionName"] == expected
+        assert os.environ["AWS_ROLE_SESSION_NAME"] == "from-env"
+        raise RequestIntercepted
 
-    OAuthCallback(session_name)(None)
-
-    assert seen == [expected]
+    session = botocore.session.Session()
+    session.register("before-call.sts.AssumeRoleWithWebIdentity", inspect_request)
+    monkeypatch.setattr(botocore.session, "Session", lambda: session)
+    with pytest.raises(RequestIntercepted):
+        OAuthCallback(session_name)(None)

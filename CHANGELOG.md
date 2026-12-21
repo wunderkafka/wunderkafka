@@ -1,14 +1,15 @@
 # CHANGELOG
 
-## v0.25.0 (2026-11-13)
+## Unreleased
 
 ### Deprecations
 
-- `oauth_callback` now shares cached AWS credentials across calls. Use a separate `OAuthCallback()` per AWS identity.
+- `oauth_callback` now shares refreshable AWS credentials across calls. Use a separate `OAuthCallback()` per AWS identity.
 
 ### Bugfixes
 
-- `OAuthCallback` resolves AWS credentials once per instance instead of building a botocore session on every token refresh.
+- `OAuthCallback` reuses refreshable AWS credentials per instance and reloads static credentials on each token request.
+- Setting a role session name no longer modifies the process environment.
 
 ## v0.24.0 (2026-11-12)
 
