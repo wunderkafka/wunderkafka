@@ -14,7 +14,7 @@ import botocore.session  # noqa: E402
 from botocore.exceptions import ClientError, RefreshWithMFAUnsupportedError  # noqa: E402
 from botocore.credentials import RefreshableCredentials  # noqa: E402
 
-from wunderkafka.callbacks.auth.iam import OAuthCallback  # noqa: E402
+from wunderkafka.callbacks.auth.iam import OAuthCallback, oauth_callback  # noqa: E402
 
 SESSION_NAME = "botocore-session-test"
 
@@ -76,13 +76,29 @@ RENEWAL_FAILURES = [
 ]
 
 
+def _signed_url(token: str) -> str:
+    return base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+
+
 def _signed_query(token: str) -> dict[str, list[str]]:
-    url = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
-    return parse_qs(urlparse(url).query)
+    return parse_qs(urlparse(_signed_url(token)).query)
 
 
 def _access_key(token: str) -> str:
     return _signed_query(token)["X-Amz-Credential"][0].split("/")[0]
+
+
+def test_deprecated_callback_reuses_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    sessions_created: list[botocore.session.Session],
+) -> None:
+    monkeypatch.setattr("wunderkafka.callbacks.auth.iam._default_callback", OAuthCallback())
+    with pytest.warns(DeprecationWarning, match="OAuthCallback"):
+        first, _ = oauth_callback(None)
+        second, _ = oauth_callback(None)
+
+    assert len(sessions_created) == 1
+    assert _access_key(first) == _access_key(second) == "AKIDEXAMPLE"
 
 
 def test_credentials_are_resolved_once(
@@ -98,8 +114,8 @@ def test_credentials_are_resolved_once(
 
     assert len(sessions_created) == 1
     assert _access_key(first_token) == _access_key(second_token) == "ASIAKEY1"
-    url = base64.urlsafe_b64decode(first_token + "==").decode()
-    assert url.startswith("https://kafka.ap-southeast-1.amazonaws.com/")
+    assert _signed_url(first_token).startswith("https://kafka.ap-southeast-1.amazonaws.com/")
+    assert isinstance(first_expiry, float)
     assert first_expiry > datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
 
 

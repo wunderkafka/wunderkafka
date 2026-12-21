@@ -2,9 +2,9 @@
 
 ## v0.25.0 (2026-11-13)
 
-### Breaking changes
+### Deprecations
 
-- Removed `oauth_callback`, use `OAuthCallback()` instead.
+- `oauth_callback` now shares cached AWS credentials across calls. Use a separate `OAuthCallback()` per AWS identity.
 
 ### Bugfixes
 
