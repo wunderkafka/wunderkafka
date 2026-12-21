@@ -3,9 +3,9 @@ import warnings
 from typing import Any
 from unittest.mock import patch
 
-import botocore.session
-from botocore.exceptions import ClientError, BotoCoreError
-from botocore.credentials import Credentials, CredentialProvider, ReadOnlyCredentials
+import botocore.session  # type: ignore[import]
+from botocore.exceptions import ClientError, BotoCoreError  # type: ignore[import]
+from botocore.credentials import Credentials, CredentialProvider, ReadOnlyCredentials  # type: ignore[import]
 from aws_msk_iam_sasl_signer import MSKAuthTokenProvider
 
 from wunderkafka.time import ts2dt

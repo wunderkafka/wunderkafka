@@ -10,9 +10,9 @@ import pytest
 pytest.importorskip("botocore")
 pytest.importorskip("aws_msk_iam_sasl_signer")
 
-import botocore.session  # noqa: E402
-from botocore.exceptions import ClientError, RefreshWithMFAUnsupportedError  # noqa: E402
-from botocore.credentials import RefreshableCredentials  # noqa: E402
+import botocore.session  # type: ignore[import]  # noqa: E402
+from botocore.exceptions import ClientError, RefreshWithMFAUnsupportedError  # type: ignore[import]  # noqa: E402
+from botocore.credentials import RefreshableCredentials  # type: ignore[import]  # noqa: E402
 
 from wunderkafka.callbacks.auth.iam import OAuthCallback, oauth_callback  # noqa: E402
 
