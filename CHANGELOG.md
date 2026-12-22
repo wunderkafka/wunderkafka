@@ -4,12 +4,16 @@
 
 ### Deprecations
 
-- `oauth_callback` now shares refreshable AWS credentials across calls. Use a separate `OAuthCallback()` per AWS identity.
+- `wunderkafka.callbacks.auth.iam.oauth_callback` is deprecated, use `OAuthCallback()` instead
 
 ### Bugfixes
 
-- `OAuthCallback` reuses refreshable AWS credentials per instance and reloads static credentials on each token request.
-- Setting a role session name no longer modifies the process environment.
+- fixed memory growth with MSK IAM auth: `OAuthCallback` created a new botocore session on every token refresh, now it keeps one, thx to @skar404 and @kiryl-yermalenak
+- `OAuthCallback` no longer changes `os.environ` to set the role session name
+
+### Package
+
+- `botocore` is now an explicit dependency of the `iam` extra
 
 ## v0.24.0 (2026-11-12)
 
