@@ -1,5 +1,4 @@
 import os
-import warnings
 from typing import Any
 from threading import Lock
 
@@ -74,9 +73,4 @@ class OAuthCallback:
         event["params"]["RoleSessionName"] = self.session_name
 
 
-_default_callback = OAuthCallback()
-
-
-def oauth_callback(_: Any) -> tuple[Token, ExpirySeconds]:  # noqa: ANN401
-    warnings.warn("oauth_callback is deprecated, use OAuthCallback() instead.", DeprecationWarning, stacklevel=2)
-    return _default_callback(_)
+oauth_callback = OAuthCallback()
