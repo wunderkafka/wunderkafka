@@ -1,6 +1,8 @@
 import os
+import re
 import json
 from typing import Any, Optional
+from urllib.parse import unquote
 
 from wunderkafka.logger import logger
 from wunderkafka.config.krb.rdkafka import init_kerberos
@@ -8,6 +10,15 @@ from wunderkafka.schema_registry.abc import AbstractHTTPClient
 from wunderkafka.config.schema_registry import SRConfig
 from wunderkafka.schema_registry.compat import http
 from wunderkafka.config.krb.schema_registry import HTTPKerberosAuth
+
+
+def _split_credentials(url: str) -> tuple[str, tuple[str, str]]:
+    # urlsplit fails on "[" and "]" in a password, while requests and httpx accept them
+    match = re.match(r"([^/?#]+://)([^/?#]*)@", url)
+    if match is None:
+        return url, ("", "")
+    username, _, password = match[2].partition(":")
+    return match[1] + url[match.end() :], (unquote(username), unquote(password))
 
 
 class KerberizableHTTPClient(AbstractHTTPClient):
@@ -20,6 +31,8 @@ class KerberizableHTTPClient(AbstractHTTPClient):
         cmd_kinit: Optional[str] = None,
         krb_timeout: int = 60,
     ) -> None:
+        self._base_url, credentials = _split_credentials(config.url)
+
         s = http.Session()
         if requires_kerberos and cmd_kinit is not None:
             init_kerberos(cmd_kinit, krb_timeout)
@@ -27,6 +40,8 @@ class KerberizableHTTPClient(AbstractHTTPClient):
                 principal=config.sasl_username,
                 mutual_authentication=config.mutual_auth,
             )
+        elif any(credentials):
+            s.auth = credentials
 
         if config.ssl_certificate_location is not None:
             if config.ssl_key_location is not None:
@@ -52,7 +67,6 @@ class KerberizableHTTPClient(AbstractHTTPClient):
         )
 
         self._session = s
-        self._base_url = config.url
 
         self._save_replay = save_replay
 
