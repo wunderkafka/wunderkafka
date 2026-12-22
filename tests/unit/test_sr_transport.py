@@ -1,9 +1,8 @@
-import json
 import base64
 import logging
 import threading
 from typing import Any
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from collections.abc import Iterator
 
 import pytest
@@ -11,104 +10,101 @@ import pytest
 from wunderkafka.config.schema_registry import SRConfig
 from wunderkafka.schema_registry.transport import KerberizableHTTPClient
 
-PASSWORD = "S3cretPassw0rd"
-AUTH_HEADER = "Basic " + base64.b64encode(f"user:{PASSWORD}".encode()).decode()
 
-
-class StubRegistry:
+class FakeRegistry(HTTPServer):
     def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _RegistryHandler)
         self.status = 200
         self.authorizations: list[str | None] = []
-        self.paths: list[str] = []
-        self.port = 0
 
 
-class RegistryServer(ThreadingHTTPServer):
-    def __init__(self, registry: StubRegistry) -> None:
-        super().__init__(("127.0.0.1", 0), StubHandler)
-        self.registry = registry
+class _RegistryHandler(BaseHTTPRequestHandler):
+    server: FakeRegistry
 
-
-class StubHandler(BaseHTTPRequestHandler):
-    server: RegistryServer
-
-    def handle_request(self) -> None:
-        registry = self.server.registry
-        registry.authorizations.append(self.headers.get("Authorization"))
-        registry.paths.append(self.path)
-        body = json.dumps({"id": 1}).encode()
-        self.send_response(registry.status)
-        self.send_header("Content-Length", str(len(body)))
+    def do_GET(self) -> None:
+        self.server.authorizations.append(self.headers.get("Authorization"))
+        self.send_response(self.server.status)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(b"{}")
 
-    do_GET = do_POST = handle_request  # noqa: N815  # http.server dispatches on these exact names
-
-    def log_message(self, *args: Any) -> None:
-        return None
+    def log_message(self, *_: Any) -> None:
+        pass
 
 
 @pytest.fixture
-def registry() -> Iterator[StubRegistry]:
-    stub = StubRegistry()
-    server = RegistryServer(stub)
-    stub.port = server.server_port
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield stub
-    server.shutdown()
-    server.server_close()
-    thread.join()
+def registry(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRegistry]:
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with FakeRegistry() as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        yield server
+        server.shutdown()
+        thread.join()
 
 
-def test_password_is_not_leaked_when_registry_is_unavailable(
-    registry: StubRegistry,
-    caplog: pytest.LogCaptureFixture,
+def test_password_from_url_is_not_leaked_when_registry_is_unavailable(
+    registry: FakeRegistry, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # given
     caplog.set_level(logging.DEBUG)
     registry.status = 503
-    client = KerberizableHTTPClient(SRConfig(url=f"http://user:{PASSWORD}@127.0.0.1:{registry.port}"))
+    client = KerberizableHTTPClient(SRConfig(url=f"http://user:secret@127.0.0.1:{registry.server_port}"))
 
-    with pytest.raises(Exception) as exc_info:  # noqa: PT011, B017  # error type depends on the installed HTTP backend
-        client.make_request("subjects/topic-value/versions?normalize=False", "POST", body={"schema": "x"})
+    # when
+    with pytest.raises(Exception, match=f"503.*http://127.0.0.1:{registry.server_port}/subjects") as exc_info:
+        client.make_request("subjects")
 
-    assert PASSWORD not in str(exc_info.value)
-    assert PASSWORD not in caplog.text
-    assert f"http://127.0.0.1:{registry.port}/subjects/topic-value/versions" in str(exc_info.value)
-
-
-def test_credentials_from_url_are_sent_as_basic_auth(registry: StubRegistry) -> None:
-    client = KerberizableHTTPClient(SRConfig(url=f"http://user:{PASSWORD}@127.0.0.1:{registry.port}"))
-
-    client.make_request("subjects", "GET")
-
-    assert registry.authorizations == [AUTH_HEADER]
-    assert registry.paths == ["/subjects"]
+    # then
+    assert "secret" not in str(exc_info.value)
+    assert "/subjects" in caplog.text
+    assert "secret" not in caplog.text
 
 
-def test_percent_encoded_password_is_decoded(registry: StubRegistry) -> None:
-    client = KerberizableHTTPClient(SRConfig(url=f"http://user:p%40ss%3Aword@127.0.0.1:{registry.port}"))
+@pytest.mark.parametrize(
+    ("url_credentials", "expected"),
+    [
+        pytest.param("user:secret", "user:secret", id="plain"),
+        pytest.param("user:p%40ss%3Aword", "user:p@ss:word", id="percent-encoded"),
+        pytest.param("user:a@b:c", "user:a@b:c", id="raw-at-and-colon"),
+        pytest.param("user:a[b]c", "user:a[b]c", id="raw-brackets"),
+        pytest.param("user", "user:", id="username-only"),
+    ],
+)
+def test_credentials_from_url_are_sent_as_basic_auth(
+    registry: FakeRegistry, url_credentials: str, expected: str
+) -> None:
+    # given
+    client = KerberizableHTTPClient(SRConfig(url=f"http://{url_credentials}@127.0.0.1:{registry.server_port}"))
 
-    client.make_request("subjects", "GET")
+    # when
+    client.make_request("subjects")
 
-    assert registry.authorizations == ["Basic " + base64.b64encode(b"user:p@ss:word").decode()]
+    # then
+    assert registry.authorizations == [f"Basic {base64.b64encode(expected.encode()).decode()}"]
 
 
-def test_url_without_credentials_is_unchanged(registry: StubRegistry) -> None:
-    url = f"http://127.0.0.1:{registry.port}/api/v1"
+def test_no_auth_is_sent_without_credentials_in_url(registry: FakeRegistry) -> None:
+    # given
+    client = KerberizableHTTPClient(SRConfig(url=f"http://127.0.0.1:{registry.server_port}"))
+
+    # when
+    client.make_request("subjects")
+
+    # then
+    assert registry.authorizations == [None]
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        pytest.param("https://user:a@b@registry:8081/api", "https://registry:8081/api", id="credentials"),
+        pytest.param("https://registry:8081/api", "https://registry:8081/api", id="no-credentials"),
+        pytest.param("https://registry/a:b@c", "https://registry/a:b@c", id="at-in-path"),
+    ],
+)
+def test_base_url_has_no_credentials(url: str, expected: str) -> None:
+    # when
     client = KerberizableHTTPClient(SRConfig(url=url))
 
-    client.make_request("subjects", "GET")
-
-    assert client.base_url == url
-    assert registry.authorizations == [None]
-    assert registry.paths == ["/api/v1/subjects"]
-
-
-def test_base_url_has_no_credentials_but_keeps_port_and_path() -> None:
-    config = SRConfig(url=f"https://user:{PASSWORD}@schema-registry.example:8081/api")
-
-    client = KerberizableHTTPClient(config)
-
-    assert client.base_url == "https://schema-registry.example:8081/api"
-    client.close()
+    # then
+    assert client.base_url == expected
