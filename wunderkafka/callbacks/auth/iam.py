@@ -17,12 +17,10 @@ class _SessionCredentialProvider(CredentialProvider):
     _refreshable: RefreshableCredentials | None = None
 
     def load(self) -> ReadOnlyCredentials:
-        # static keys are looked up on every call, as they may have been rotated
         credentials = self._refreshable or self.session.get_component("credential_provider").load_credentials()
         if credentials is None:
             msg = "No AWS credentials found for MSK IAM auth"
             raise RuntimeError(msg)
-        # the signer reads key, secret and token one by one; a refresh in between would mix two sets
         frozen: ReadOnlyCredentials = credentials.get_frozen_credentials()
         if isinstance(credentials, RefreshableCredentials):
             # botocore>=1.45 silently returns expired credentials when it fails to refresh them
@@ -34,11 +32,6 @@ class _SessionCredentialProvider(CredentialProvider):
 
 
 class OAuthCallback:
-    """MSK IAM ``oauth_cb``.
-
-    Keeps one botocore session: a session per token leaves megabytes of cyclic garbage behind on every refresh.
-    """
-
     def __init__(self, session_name: str | None = None):
         self.session_name = session_name
         self._provider: _SessionCredentialProvider | None = None
@@ -61,14 +54,11 @@ class OAuthCallback:
                     region, provider
                 )
             except Exception:
-                # librdkafka retries every 10 seconds, so keep the session or a long STS outage would pile them up;
-                # AWS profiles are the exception: a session parses them only once and would not see them fixed
+                # a new session per retry leaks memory, but only a new one re-reads AWS profiles
                 has_profiles = provider.session.available_profiles
                 self._provider = None if has_profiles else _SessionCredentialProvider(provider.session)
                 raise
         logger.info(f"Generated auth token for region {region} with expiry {ts2dt(expiry_ms)}")
-        # Note that this library expects oauth_cb to return expiry time in seconds since epoch,
-        # while the token generator returns expiry in ms
         return auth_token, expiry_ms / 1000
 
     def _create_session(self) -> Session:
@@ -78,7 +68,6 @@ class OAuthCallback:
         return session
 
     def _set_role_session_name(self, **event: Any) -> None:  # noqa: ANN401
-        """Botocore itself takes this name only from a profile or the environment, which is shared by all threads."""
         event["params"]["RoleSessionName"] = self.session_name
 
 
