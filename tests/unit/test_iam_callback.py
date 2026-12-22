@@ -1,222 +1,218 @@
-from __future__ import annotations
-
+import gc
 import os
 import base64
 import datetime
+import threading
+from typing import Any
 from pathlib import Path
-from threading import Barrier
+from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from botocore.session import Session
+from botocore.exceptions import ClientError
 
-pytest.importorskip("botocore")
-pytest.importorskip("aws_msk_iam_sasl_signer")
+from wunderkafka.callbacks.auth.iam import OAuthCallback
 
-import botocore.session  # type: ignore[import]  # noqa: E402
-from botocore.exceptions import ClientError, RefreshWithMFAUnsupportedError  # type: ignore[import]  # noqa: E402
-from botocore.credentials import RefreshableCredentials  # type: ignore[import]  # noqa: E402
+STS_RESPONSE = (
+    "<{action}Response><{action}Result><Credentials>"
+    "<AccessKeyId>ASIAKEY{n}</AccessKeyId><SecretAccessKey>secret{n}</SecretAccessKey>"
+    "<SessionToken>token{n}</SessionToken><Expiration>{expiration}</Expiration>"
+    "</Credentials></{action}Result></{action}Response>"
+)
+STS_ERROR = "<ErrorResponse><Error><Code>AccessDenied</Code><Message>denied</Message></Error></ErrorResponse>"
 
-from wunderkafka.callbacks.auth.iam import OAuthCallback, oauth_callback  # noqa: E402
 
-SESSION_NAME = "botocore-session-test"
+class FakeSts(HTTPServer):
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _StsHandler)
+        self.role_session_names: list[str] = []
+        self.authorizations: list[str] = []
+        self.credentials_ttl = datetime.timedelta(hours=1)
+        self.is_failing = False
+
+
+class _StsHandler(BaseHTTPRequestHandler):
+    server: FakeSts
+
+    def do_POST(self) -> None:
+        request = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        self.server.role_session_names.append(request["RoleSessionName"][0])
+        self.server.authorizations.append(self.headers.get("Authorization", ""))
+        body = STS_RESPONSE.format(
+            action=request["Action"][0],
+            n=len(self.server.role_session_names),
+            expiration=(datetime.datetime.now(tz=datetime.timezone.utc) + self.server.credentials_ttl).isoformat(),
+        )
+        self.send_response(403 if self.server.is_failing else 200)
+        self.end_headers()
+        self.wfile.write((STS_ERROR if self.server.is_failing else body).encode())
+
+    def log_message(self, *_: Any) -> None:
+        pass
+
+
+def _keys(access_key: str) -> str:
+    return f"[default]\naws_access_key_id = {access_key}\naws_secret_access_key = secret\n"
 
 
 @pytest.fixture(autouse=True)
-def static_aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def aws_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for key in list(os.environ):
         if key.startswith("AWS_"):
             monkeypatch.delenv(key)
+    monkeypatch.setenv("AWS_REGION", "ap-southeast-1")
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "config"))
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "credentials"))
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
-    monkeypatch.setenv("AWS_REGION", "ap-southeast-1")
 
 
 @pytest.fixture
-def sessions_created(monkeypatch: pytest.MonkeyPatch) -> list[botocore.session.Session]:
-    created: list[botocore.session.Session] = []
-    original_init = botocore.session.Session.__init__
-
-    def tracking_init(self: botocore.session.Session, *args: object, **kwargs: object) -> None:
-        created.append(self)
-        original_init(self, *args, **kwargs)
-
-    monkeypatch.setattr(botocore.session.Session, "__init__", tracking_init)
-    return created
+def static_keys(tmp_path: Path) -> Path:
+    path = tmp_path / "credentials"
+    path.write_text(_keys("AKIAOLD"))
+    return path
 
 
-def _rotating_credentials(expires_in: datetime.timedelta) -> RefreshableCredentials:
-    issued = iter(range(1, 100))
-
-    def refresh() -> dict[str, str]:
-        n = next(issued)
-        return {
-            "access_key": f"ASIAKEY{n}",
-            "secret_key": f"secret{n}",
-            "token": f"token{n}",
-            "expiry_time": (datetime.datetime.now(tz=datetime.timezone.utc) + expires_in).isoformat(),
-        }
-
-    return RefreshableCredentials.create_from_metadata(refresh(), refresh, "test")
-
-
-def _failing_to_renew(error: Exception) -> RefreshableCredentials:
-    def refresh() -> dict[str, str]:
-        raise error
-
-    metadata = {
-        "access_key": "ASIASTALE",
-        "secret_key": "stale",
-        "token": "stale",
-        "expiry_time": (datetime.datetime.now(tz=datetime.timezone.utc) + datetime.timedelta(minutes=5)).isoformat(),
-    }
-    return RefreshableCredentials.create_from_metadata(metadata, refresh, "test")
+@pytest.fixture
+def sts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeSts]:
+    token_path = tmp_path / "web-identity-token"
+    token_path.write_text("web-identity-token")
+    with FakeSts() as server:
+        monkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+        monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_path))
+        monkeypatch.setenv("AWS_ENDPOINT_URL_STS", f"http://127.0.0.1:{server.server_port}")
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        yield server
+        server.shutdown()
+        thread.join()
 
 
-RENEWAL_FAILURES = [
-    pytest.param(RefreshWithMFAUnsupportedError(), id="mfa-profile"),
-    pytest.param(
-        ClientError({"Error": {"Code": "InvalidClientTokenId"}}, "AssumeRole"),
-        id="rotated-source-profile-keys",
-    ),
-]
+@pytest.fixture
+def role_profile(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, static_keys: Path, sts: FakeSts) -> FakeSts:
+    monkeypatch.setenv("AWS_PROFILE", "role")
+    (tmp_path / "config").write_text(
+        "[profile role]\nregion = ap-southeast-1\nrole_arn = arn:aws:iam::123456789012:role/test\n"
+        "source_profile = default\n"
+    )
+    return sts
 
 
-def _signed_url(token: str) -> str:
-    return base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+@pytest.fixture
+def paused_gc() -> Iterator[None]:
+    gc.collect()
+    gc.disable()
+    yield
+    gc.enable()
+
+
+def _count_sessions() -> int:
+    return sum(type(obj) is Session for obj in gc.get_objects())
 
 
 def _signed_query(token: str) -> dict[str, list[str]]:
-    return parse_qs(urlparse(_signed_url(token)).query)
+    url = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+    return parse_qs(urlparse(url).query)
 
 
 def _access_key(token: str) -> str:
     return _signed_query(token)["X-Amz-Credential"][0].split("/")[0]
 
 
-def test_deprecated_callback_reuses_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-    sessions_created: list[botocore.session.Session],
-) -> None:
-    credentials = _rotating_credentials(expires_in=datetime.timedelta(hours=1))
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
-    monkeypatch.setattr("wunderkafka.callbacks.auth.iam._default_callback", OAuthCallback())
-    with pytest.warns(DeprecationWarning, match="OAuthCallback"):
-        first, _ = oauth_callback(None)
-        second, _ = oauth_callback(None)
+@pytest.mark.usefixtures("paused_gc")
+@pytest.mark.parametrize("credentials_source", ["static_keys", "sts", "role_profile"])
+def test_tokens_share_one_botocore_session(request: pytest.FixtureRequest, credentials_source: str) -> None:
+    # given
+    request.getfixturevalue(credentials_source)
+    callback = OAuthCallback()
+    sessions_before = _count_sessions()
 
-    assert len(sessions_created) == 1
-    assert _access_key(first) == _access_key(second) == "ASIAKEY1"
-
-
-def test_credentials_are_resolved_once(
-    monkeypatch: pytest.MonkeyPatch,
-    sessions_created: list[botocore.session.Session],
-) -> None:
-    credentials = _rotating_credentials(expires_in=datetime.timedelta(hours=1))
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
-    callback = OAuthCallback(SESSION_NAME)
-
-    first_token, first_expiry = callback(None)
-    second_token, _ = callback(None)
-
-    assert len(sessions_created) == 1
-    assert _access_key(first_token) == _access_key(second_token) == "ASIAKEY1"
-    assert _signed_url(first_token).startswith("https://kafka.ap-southeast-1.amazonaws.com/")
-    assert isinstance(first_expiry, float)
-    assert first_expiry > datetime.datetime.now(tz=datetime.timezone.utc).timestamp()
-
-
-def test_token_is_signed_with_one_consistent_refreshed_credentials_set(monkeypatch: pytest.MonkeyPatch) -> None:
-    # inside botocore's mandatory refresh window every read of live credentials refreshes them
-    credentials = _rotating_credentials(expires_in=datetime.timedelta(minutes=5))
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
-    callback = OAuthCallback(SESSION_NAME)
-
-    first = _signed_query(callback(None)[0])
-    second = _signed_query(callback(None)[0])
-
-    first_key = first["X-Amz-Credential"][0].split("/")[0]
-    second_key = second["X-Amz-Credential"][0].split("/")[0]
-    assert first_key != second_key
-    assert first["X-Amz-Security-Token"] == [first_key.replace("ASIAKEY", "token")]
-    assert second["X-Amz-Security-Token"] == [second_key.replace("ASIAKEY", "token")]
-
-
-@pytest.mark.parametrize("error", RENEWAL_FAILURES)
-def test_credentials_that_fail_to_renew_are_resolved_again_on_the_next_call(
-    monkeypatch: pytest.MonkeyPatch,
-    sessions_created: list[botocore.session.Session],
-    error: Exception,
-) -> None:
-    resolutions = iter([_failing_to_renew(error), _rotating_credentials(expires_in=datetime.timedelta(hours=1))])
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: next(resolutions))
-    callback = OAuthCallback(SESSION_NAME)
-
-    with pytest.raises(type(error)):
+    # when
+    for _ in range(3):
         callback(None)
-    token, _ = callback(None)
 
-    assert len(sessions_created) == 2
-    assert _access_key(token) == "ASIAKEY1"
-
-
-def test_static_credentials_are_reloaded(monkeypatch: pytest.MonkeyPatch) -> None:
-    callback = OAuthCallback()
-    assert _access_key(callback(None)[0]) == "AKIDEXAMPLE"
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIDROTATED")
-    assert _access_key(callback(None)[0]) == "AKIDROTATED"
-
-
-def test_concurrent_calls_share_refreshable_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-    sessions_created: list[botocore.session.Session],
-) -> None:
-    credentials = _rotating_credentials(expires_in=datetime.timedelta(hours=1))
-    monkeypatch.setattr(botocore.session.Session, "get_credentials", lambda _: credentials)
-    callback = OAuthCallback()
-    start = Barrier(4)
-
-    def sign(_: int) -> str:
-        start.wait(timeout=5)
-        return _access_key(callback(None)[0])
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        assert list(pool.map(sign, range(4))) == ["ASIAKEY1"] * 4
-    assert len(sessions_created) == 1
+    # then
+    assert _count_sessions() - sessions_before == 1
 
 
 @pytest.mark.parametrize(
     ("session_name", "expected"),
     [
-        pytest.param(SESSION_NAME, SESSION_NAME, id="named-overrides-env"),
+        pytest.param("named", "named", id="own-name-wins"),
         pytest.param(None, "from-env", id="unnamed-keeps-env"),
     ],
 )
-def test_role_session_name_is_scoped_to_web_identity_request(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session_name: str | None, expected: str
+def test_role_is_assumed_once_under_session_name(
+    monkeypatch: pytest.MonkeyPatch, sts: FakeSts, session_name: str | None, expected: str
 ) -> None:
-    monkeypatch.delenv("AWS_ACCESS_KEY_ID")
-    monkeypatch.delenv("AWS_SECRET_ACCESS_KEY")
+    # given
     monkeypatch.setenv("AWS_ROLE_SESSION_NAME", "from-env")
-    monkeypatch.setenv("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
-    token_path = tmp_path / "token"
-    token_path.write_text("test-token")
-    monkeypatch.setenv("AWS_WEB_IDENTITY_TOKEN_FILE", str(token_path))
+    callback = OAuthCallback(session_name)
 
-    class RequestIntercepted(Exception):
-        pass
+    # when
+    callback(None)
+    callback(None)
 
-    def inspect_request(params: dict[str, dict[str, str]], **_: object) -> None:
-        assert params["body"]["RoleSessionName"] == expected
-        assert os.environ["AWS_ROLE_SESSION_NAME"] == "from-env"
-        raise RequestIntercepted
+    # then
+    assert sts.role_session_names == [expected]
 
-    session = botocore.session.Session()
-    session.register("before-call.sts.AssumeRoleWithWebIdentity", inspect_request)
-    monkeypatch.setattr(botocore.session, "Session", lambda: session)
-    with pytest.raises(RequestIntercepted):
-        OAuthCallback(session_name)(None)
+
+def test_threads_sharing_callback_assume_role_once(role_profile: FakeSts) -> None:
+    # given
+    callback = OAuthCallback()
+
+    # when
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        tokens = [token for token, _ in pool.map(callback, range(8))]
+
+    # then
+    assert {_access_key(token) for token in tokens} == {"ASIAKEY1"}
+
+
+def test_token_is_signed_with_one_credentials_set_while_they_renew(sts: FakeSts) -> None:
+    # given
+    sts.credentials_ttl = datetime.timedelta(minutes=5)
+    callback = OAuthCallback()
+    callback(None)
+
+    # when
+    token, _ = callback(None)
+
+    # then
+    issued = _access_key(token).removeprefix("ASIAKEY")
+    assert int(issued) > 1
+    assert _signed_query(token)["X-Amz-Security-Token"] == [f"token{issued}"]
+
+
+def test_failed_renewal_makes_next_call_read_profile_again(static_keys: Path, role_profile: FakeSts) -> None:
+    # given
+    callback = OAuthCallback()
+    role_profile.is_failing = True
+    with pytest.raises(ClientError, match="AccessDenied"):
+        callback(None)
+
+    # when
+    role_profile.is_failing = False
+    static_keys.write_text(_keys("AKIANEW"))
+    callback(None)
+
+    # then
+    assert "Credential=AKIAOLD/" in role_profile.authorizations[0]
+    assert "Credential=AKIANEW/" in role_profile.authorizations[1]
+
+
+def test_rotated_static_keys_are_picked_up(static_keys: Path) -> None:
+    # given
+    callback = OAuthCallback()
+    callback(None)
+
+    # when
+    static_keys.write_text(_keys("AKIANEW"))
+    token, _ = callback(None)
+
+    # then
+    assert _access_key(token) == "AKIANEW"
