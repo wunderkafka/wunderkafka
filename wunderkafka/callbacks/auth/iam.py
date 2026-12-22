@@ -14,16 +14,23 @@ ExpirySeconds = float
 
 
 class _SessionCredentialProvider(CredentialProvider):
+    _refreshable: RefreshableCredentials | None = None
+
     def load(self) -> ReadOnlyCredentials:
-        credentials = self.session.get_credentials()
-        if credentials is not None and not isinstance(credentials, RefreshableCredentials):
-            # the session caches static keys forever, while its provider chain re-reads them and sees rotated ones
-            credentials = self.session.get_component("credential_provider").load_credentials()
+        # static keys are looked up on every call, as they may have been rotated
+        credentials = self._refreshable or self.session.get_component("credential_provider").load_credentials()
         if credentials is None:
             msg = "No AWS credentials found for MSK IAM auth"
             raise RuntimeError(msg)
         # the signer reads key, secret and token one by one; a refresh in between would mix two sets
-        return credentials.get_frozen_credentials()
+        frozen: ReadOnlyCredentials = credentials.get_frozen_credentials()
+        if isinstance(credentials, RefreshableCredentials):
+            # botocore>=1.45 silently returns expired credentials when it fails to refresh them
+            if credentials.refresh_needed(refresh_in=0):
+                msg = "AWS credentials for MSK IAM auth have expired and were not refreshed"
+                raise RuntimeError(msg)
+            self._refreshable = credentials
+        return frozen
 
 
 class OAuthCallback:
@@ -34,7 +41,7 @@ class OAuthCallback:
 
     def __init__(self, session_name: str | None = None):
         self.session_name = session_name
-        self._session: Session | None = None
+        self._provider: _SessionCredentialProvider | None = None
         self._lock = Lock()
 
     # as the librdkafka on `sasl.oauthbearer.config` doc says,
@@ -48,14 +55,16 @@ class OAuthCallback:
             raise RuntimeError(msg)
 
         with self._lock:
-            session = self._session = self._session or self._create_session()
+            provider = self._provider = self._provider or _SessionCredentialProvider(self._create_session())
             try:
                 auth_token, expiry_ms = MSKAuthTokenProvider.generate_auth_token_from_credentials_provider(
-                    region, _SessionCredentialProvider(session)
+                    region, provider
                 )
             except Exception:
-                # a session parses AWS profiles only once, so the next call needs a new one to see them fixed
-                self._session = None
+                # librdkafka retries every 10 seconds, so keep the session or a long STS outage would pile them up;
+                # AWS profiles are the exception: a session parses them only once and would not see them fixed
+                has_profiles = provider.session.available_profiles
+                self._provider = None if has_profiles else _SessionCredentialProvider(provider.session)
                 raise
         logger.info(f"Generated auth token for region {region} with expiry {ts2dt(expiry_ms)}")
         # Note that this library expects oauth_cb to return expiry time in seconds since epoch,

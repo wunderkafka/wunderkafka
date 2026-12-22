@@ -188,6 +188,36 @@ def test_token_is_signed_with_one_credentials_set_while_they_renew(sts: FakeSts)
     assert _signed_query(token)["X-Amz-Security-Token"] == [f"token{issued}"]
 
 
+@pytest.mark.usefixtures("paused_gc")
+def test_web_identity_recovers_from_failures_within_one_session(sts: FakeSts) -> None:
+    # given
+    sts.credentials_ttl = datetime.timedelta(minutes=5)
+    callback = OAuthCallback()
+    sessions_before = _count_sessions()
+    callback(None)
+    sts.is_failing = True
+    for _ in range(3):
+        with pytest.raises(ClientError, match="AccessDenied"):
+            callback(None)
+
+    # when
+    sts.is_failing = False
+    callback(None)
+
+    # then
+    assert _count_sessions() - sessions_before == 1
+
+
+def test_expired_credentials_are_not_used(sts: FakeSts) -> None:
+    # given
+    sts.credentials_ttl = datetime.timedelta(minutes=-1)
+    callback = OAuthCallback()
+
+    # when / then
+    with pytest.raises(RuntimeError, match="expired"):
+        callback(None)
+
+
 def test_failed_renewal_makes_next_call_read_profile_again(static_keys: Path, role_profile: FakeSts) -> None:
     # given
     callback = OAuthCallback()
