@@ -1,36 +1,74 @@
 import os
 from typing import Any
-from unittest.mock import patch
+from threading import Lock
 
+from botocore.session import Session
+from botocore.credentials import CredentialProvider, ReadOnlyCredentials, RefreshableCredentials
 from aws_msk_iam_sasl_signer import MSKAuthTokenProvider
 
 from wunderkafka.time import ts2dt
 from wunderkafka.logger import logger
 
 Token = str
-ExpiryMs = int
+ExpirySeconds = float
+
+
+class _SessionCredentialProvider(CredentialProvider):
+    _refreshable: RefreshableCredentials | None = None
+
+    def load(self) -> ReadOnlyCredentials:
+        credentials = self._refreshable or self.session.get_component("credential_provider").load_credentials()
+        if credentials is None:
+            msg = "No AWS credentials found for MSK IAM auth"
+            raise RuntimeError(msg)
+        frozen: ReadOnlyCredentials = credentials.get_frozen_credentials()
+        if isinstance(credentials, RefreshableCredentials):
+            # botocore>=1.45 silently returns expired credentials when it fails to refresh them
+            if credentials.refresh_needed(refresh_in=0):
+                msg = "AWS credentials for MSK IAM auth have expired and were not refreshed"
+                raise RuntimeError(msg)
+            self._refreshable = credentials
+        return frozen
 
 
 class OAuthCallback:
-    def __init__(self, session_name: str):
+    def __init__(self, session_name: str | None = None):
         self.session_name = session_name
+        self._provider: _SessionCredentialProvider | None = None
+        self._lock = Lock()
 
-    def __call__(self, _: Any) -> tuple[Token, ExpiryMs]:  # noqa: ANN401
-        with patch.dict(os.environ, {"AWS_ROLE_SESSION_NAME": self.session_name}):
-            return oauth_callback(None)
+    # as the librdkafka on `sasl.oauthbearer.config` doc says,
+    #   "The format is implementation-dependent and must be parsed accordingly"
+    # so we can't annotate `_` with something meaningful.
+    # we just don't use it for now
+    def __call__(self, _: Any) -> tuple[Token, ExpirySeconds]:  # noqa: ANN401
+        region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+        if not region:
+            msg = "Region not set - export AWS_REGION or AWS_DEFAULT_REGION before running."
+            raise RuntimeError(msg)
+
+        with self._lock:
+            provider = self._provider = self._provider or _SessionCredentialProvider(self._create_session())
+            try:
+                auth_token, expiry_ms = MSKAuthTokenProvider.generate_auth_token_from_credentials_provider(
+                    region, provider
+                )
+            except Exception:
+                # a new session per retry leaks memory, but only a new one re-reads AWS profiles
+                has_profiles = provider.session.available_profiles
+                self._provider = None if has_profiles else _SessionCredentialProvider(provider.session)
+                raise
+        logger.info(f"Generated auth token for region {region} with expiry {ts2dt(expiry_ms)}")
+        return auth_token, expiry_ms / 1000
+
+    def _create_session(self) -> Session:
+        session = Session()
+        if self.session_name:
+            session.register("provide-client-params.sts.AssumeRoleWithWebIdentity", self._set_role_session_name)
+        return session
+
+    def _set_role_session_name(self, **event: Any) -> None:  # noqa: ANN401
+        event["params"]["RoleSessionName"] = self.session_name
 
 
-# as the librdkafka on `sasl.oauthbearer.config` doc says,
-#   "The format is implementation-dependent and must be parsed accordingly"
-# so we can't annotate `_` with something meaningful.
-# we just don't use it for now
-def oauth_callback(_: Any) -> tuple[Token, ExpiryMs]:  # noqa: ANN401
-    region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-    if not region:
-        msg = "Region not set - export AWS_REGION or AWS_DEFAULT_REGION before running."
-        raise RuntimeError(msg)
-    auth_token, expiry_ms = MSKAuthTokenProvider.generate_auth_token(region)
-    # Note that this library expects oauth_cb to return expiry time in seconds since epoch,
-    # while the token generator returns expiry in ms
-    logger.info(f"Generated auth token for region {region} with expiry {ts2dt(expiry_ms)}")
-    return auth_token, expiry_ms / 1000
+oauth_callback = OAuthCallback()
