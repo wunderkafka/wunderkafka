@@ -1,5 +1,16 @@
 # CHANGELOG
 
+## v0.24.1 (2026-12-22)
+
+### Bugfixes
+
+- fixed memory growth with MSK IAM auth: `OAuthCallback` and `oauth_callback` created a new botocore session on every token refresh, now each keeps one, thx to @skar404 and @kiryl-yermalenak
+- `OAuthCallback` no longer changes `os.environ` to set the role session name
+
+### Package
+
+- `botocore` is now an explicit dependency of the `iam` extra
+
 ## v0.24.0 (2026-11-12)
 
 ### Breaking changes
