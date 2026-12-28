@@ -54,9 +54,11 @@ class OAuthCallback:
                     region, provider
                 )
             except Exception:
-                # a new session per retry leaks memory, but only a new one re-reads AWS profiles
-                has_profiles = provider.session.available_profiles
-                self._provider = None if has_profiles else _SessionCredentialProvider(provider.session)
+                # Reuse the session to limit memory growth on retries unless we need to reload AWS profiles.
+                if provider.session.available_profiles:
+                    self._provider = None
+                else:
+                    self._provider = _SessionCredentialProvider(provider.session)
                 raise
         logger.info(f"Generated auth token for region {region} with expiry {ts2dt(expiry_ms)}")
         return auth_token, expiry_ms / 1000
