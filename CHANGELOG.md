@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## v0.24.2 (2026-12-22)
+
+### Bugfixes
+
+- credentials from `SRConfig.url` (`https://user:password@host`) no longer get into logs and exceptions, they are sent as basic auth instead, thx to @xsantos-fhl
+
 ## v0.24.1 (2026-12-22)
 
 ### Bugfixes
